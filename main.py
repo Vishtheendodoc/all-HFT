@@ -130,18 +130,17 @@ def fetch_expiry_list(security_id: int) -> list:
 
 
 # Fetch option chain
-def fetch_option_chain(security_id: int) -> dict:
-    """Fetch latest option chain using nearest expiry per Dhan API v2 docs."""
+def fetch_option_chain(security_id: int) -> tuple[dict, str]:
+    """Fetch option chain for given securityId and return (data, expiry)."""
     if security_id in [13, 25, 11536]:
         seg = "IDX_I"
     else:
         seg = "NSE_EQ"
 
-    # get nearest expiry
     expiries = fetch_expiry_list(security_id)
     if not expiries:
         raise Exception(f"No expiries available for {security_id}")
-    expiry = expiries[0]
+    expiry = expiries[0]  # nearest expiry
 
     payload = {
         "UnderlyingScrip": security_id,
@@ -151,15 +150,9 @@ def fetch_option_chain(security_id: int) -> dict:
 
     print(f"[{datetime.utcnow().isoformat()}] Fetching {security_id} with expiry={expiry}")
 
-    try:
-        data = post_with_retries(OPTION_CHAIN_URL, payload, HEADERS)
-        return data
-    except Exception as e:
-        if hasattr(e, "response") and e.response is not None:
-            print(f"[ERROR] {security_id} -> {e.response.text}")
-        else:
-            print(f"[ERROR] {security_id} -> {traceback.format_exc()}")
-        raise
+    data = post_with_retries(OPTION_CHAIN_URL, payload, HEADERS)
+    return data, expiry
+
 
 
 # Save snapshot to DB
@@ -173,40 +166,44 @@ def save_snapshot(symbol: str, securityId: int, expiry: str, last_price: float, 
 
 # Background polling loop
 def poll_loop(stock_list: List[Dict]):
+    """Continuously fetch option chains for each stock, respecting rate limits."""
     i = 0
     n = len(stock_list)
+    print(f"Started poll loop thread for stocks: {[s['symbol'] for s in stock_list]}")
+
     while True:
         try:
             stock = stock_list[i % n]
             securityId = stock["securityId"]
             symbol = stock["symbol"]
-            # Fetch option chain (if you want expiry-specific logic, call expiry list & loop)
+
+            # Fetch option chain and expiry
             try:
-                oc = fetch_option_chain(securityId)
+                oc, expiry = fetch_option_chain(securityId)
             except Exception as e:
                 print(f"[{datetime.utcnow().isoformat()}] Error fetching {symbol} ({securityId}): {e}")
                 time.sleep(RATE_LIMIT_SECONDS)
                 i += 1
                 continue
 
-
-            # Extract some basic fields and store
+            # Extract LTP and save to DB
             last_price = oc.get("data", {}).get("last_price", None)
-            expiry = None
-            if "data" in oc and "expiries" in oc["data"]:
-                # some responses give expiries list
-                expiries = oc["data"].get("expiries", [])
-                expiry = expiries[0] if expiries else None
-
             save_snapshot(symbol, securityId, expiry, last_price, oc)
-            print(f"[{datetime.utcnow().isoformat()}] Fetched {symbol} ({securityId}) last_price={last_price}")
 
-            # Respect global rate limit
+            print(
+                f"[{datetime.utcnow().isoformat()}] "
+                f"Fetched {symbol} ({securityId}) expiry={expiry} last_price={last_price}"
+            )
+
+            # Respect API rate limit
             time.sleep(RATE_LIMIT_SECONDS)
             i += 1
+
         except Exception as e:
             print("Unexpected error in poll_loop:", e)
+            traceback.print_exc()
             time.sleep(5)
+
 
 # API Models
 class SnapshotOut(BaseModel):

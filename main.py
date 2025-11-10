@@ -8,7 +8,7 @@ import subprocess
 from datetime import datetime
 from threading import Thread
 from typing import List, Dict
-
+import traceback
 import requests
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -105,16 +105,62 @@ def post_with_retries(url, payload, headers, timeout=REQUEST_TIMEOUT):
             backoff *= RETRY_BACKOFF
 
 # Fetch expiry list (used optionally)
-def fetch_expiry_list(security_id: int, segment: str="EQ") -> Dict:
-    payload = {"UnderlyingScrip": security_id, "UnderlyingSeg": segment}
-    return post_with_retries(EXPIRY_LIST_URL, payload, HEADERS)
+def fetch_expiry_list(security_id: int) -> list:
+    """Fetch available expiries for a given securityId (NSE F&O only)."""
+    # Determine correct segment
+    if security_id in [13, 25, 11536]:  # NIFTY, BANKNIFTY, FINNIFTY
+        seg = "IDX_I"
+    else:
+        seg = "NSE_EQ"
+
+    payload = {
+        "UnderlyingScrip": security_id,
+        "UnderlyingSeg": seg
+    }
+
+    try:
+        resp = post_with_retries(EXPIRY_LIST_URL, payload, HEADERS)
+        expiries = resp.get("data", [])
+        if not expiries:
+            print(f"[WARN] No expiries returned for {security_id}")
+        return expiries
+    except Exception as e:
+        print(f"[ERROR] Expiry list fetch failed for {security_id}: {e}")
+        return []
+
 
 # Fetch option chain
-def fetch_option_chain(security_id: int, expiry: str=None, segment: str="EQ") -> Dict:
-    payload = {"UnderlyingScrip": security_id, "UnderlyingSeg": segment}
-    if expiry:
-        payload["Expiry"] = expiry
-    return post_with_retries(OPTION_CHAIN_URL, payload, HEADERS)
+def fetch_option_chain(security_id: int) -> dict:
+    """Fetch latest option chain using nearest expiry per Dhan API v2 docs."""
+    if security_id in [13, 25, 11536]:
+        seg = "IDX_I"
+    else:
+        seg = "NSE_EQ"
+
+    # get nearest expiry
+    expiries = fetch_expiry_list(security_id)
+    if not expiries:
+        raise Exception(f"No expiries available for {security_id}")
+    expiry = expiries[0]
+
+    payload = {
+        "UnderlyingScrip": security_id,
+        "UnderlyingSeg": seg,
+        "Expiry": expiry
+    }
+
+    print(f"[{datetime.utcnow().isoformat()}] Fetching {security_id} with expiry={expiry}")
+
+    try:
+        data = post_with_retries(OPTION_CHAIN_URL, payload, HEADERS)
+        return data
+    except Exception as e:
+        if hasattr(e, "response") and e.response is not None:
+            print(f"[ERROR] {security_id} -> {e.response.text}")
+        else:
+            print(f"[ERROR] {security_id} -> {traceback.format_exc()}")
+        raise
+
 
 # Save snapshot to DB
 def save_snapshot(symbol: str, securityId: int, expiry: str, last_price: float, raw_json: Dict):
@@ -139,10 +185,10 @@ def poll_loop(stock_list: List[Dict]):
                 oc = fetch_option_chain(securityId)
             except Exception as e:
                 print(f"[{datetime.utcnow().isoformat()}] Error fetching {symbol} ({securityId}): {e}")
-                # Respect rate-limit delay even after error
                 time.sleep(RATE_LIMIT_SECONDS)
                 i += 1
                 continue
+
 
             # Extract some basic fields and store
             last_price = oc.get("data", {}).get("last_price", None)
